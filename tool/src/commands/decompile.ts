@@ -1,80 +1,60 @@
-import { resolve, basename } from "path";
-import { $ } from "bun";
+import { resolve, basename } from "node:path";
+import { copyInto, mkdirp, rmrf } from "../lib/fsx";
 import { extractJar } from "../lib/jar";
 import { decompileClasses } from "../lib/vineflower";
-import { writeProjectJson, type ProjectMetadata } from "../lib/project";
+import { getProjectDir, storeJarPath, writeProjectJson, type ProjectMetadata } from "../lib/project";
 import { hashFile } from "../lib/hash";
+import { hashSources, writePristine } from "../lib/pristine";
 
 export async function decompile(jarPath: string, projectName?: string) {
   const resolvedJar = resolve(jarPath);
   const name = projectName ?? basename(jarPath, ".jar");
-
-  // Project directory is sibling to tool/
-  const toolDir = resolve(import.meta.dir, "../..");
-  const projectDir = resolve(toolDir, "..", name);
+  const projectDir = await getProjectDir(name);
 
   console.log(`Decompiling ${resolvedJar} to ${projectDir}`);
 
-  // Check if project already exists
   const projectExists = await Bun.file(resolve(projectDir, "project.json")).exists();
   if (projectExists) {
     console.error(`Project ${name} already exists. Use 'mcmod update' to update it.`);
     process.exit(1);
   }
 
-  // Create project structure
-  await Bun.write(resolve(projectDir, ".gitkeep"), "");
-  await $`mkdir -p ${projectDir}/src ${projectDir}/resources ${projectDir}/libs`;
+  const srcDir = resolve(projectDir, "src");
+  for (const dir of ["src", "resources", "libs"]) await mkdirp(resolve(projectDir, dir));
 
-  // Extract JAR to temp directory
   const tempDir = resolve(projectDir, ".temp");
-  await $`mkdir -p ${tempDir}`;
-
+  await rmrf(tempDir);
   console.log("Extracting JAR...");
   await extractJar(resolvedJar, tempDir);
 
-  // Decompile classes
   console.log("Decompiling classes with Vineflower...");
-  await decompileClasses(tempDir, resolve(projectDir, "src"));
+  const vineflowerVersion = await decompileClasses(tempDir, srcDir);
 
-  // Copy resources (non-class files)
   console.log("Copying resources...");
   await copyResources(tempDir, resolve(projectDir, "resources"));
 
-  // Calculate JAR hash and write project.json
-  const jarHash = await hashFile(resolvedJar);
   const metadata: ProjectMetadata = {
-    name,
-    sourceJar: resolvedJar,
-    sourceJarHash: jarHash,
+    name: basename(projectDir),
+    sourceJar: storeJarPath(resolvedJar),
+    sourceJarHash: await hashFile(resolvedJar),
     decompileDate: new Date().toISOString(),
-    vineflowerVersion: "1.11.2",
+    vineflowerVersion,
   };
   await writeProjectJson(projectDir, metadata);
+  await writePristine(projectDir, await hashSources(srcDir));
 
-  // Cleanup temp
-  await $`rm -rf ${tempDir}`;
+  await rmrf(tempDir);
 
-  console.log(`\nProject ${name} created successfully!`);
-  console.log(`  Source: ${projectDir}/src`);
-  console.log(`  Resources: ${projectDir}/resources`);
+  console.log(`\nProject ${metadata.name} created successfully!`);
+  console.log(`  Source: ${srcDir}`);
+  console.log(`  Resources: ${resolve(projectDir, "resources")}`);
 }
 
 async function copyResources(extractedDir: string, resourcesDir: string) {
-  // Find all non-class files and copy them (including dotfiles like .mcassetsroot)
+  // Everything that is not a class file, dotfiles included (for example .mcassetsroot).
   const glob = new Bun.Glob("**/*");
-
   for await (const file of glob.scan({ cwd: extractedDir, onlyFiles: true, dot: true })) {
     if (file.endsWith(".class")) continue;
-
-    const srcPath = resolve(extractedDir, file);
-    const destPath = resolve(resourcesDir, file);
-
-    // Create parent directory
-    const destDir = resolve(destPath, "..");
-    await $`mkdir -p ${destDir}`;
-
-    // Copy file
-    await $`cp ${srcPath} ${destPath}`;
+    await copyInto(resolve(extractedDir, file), resolve(resourcesDir, file));
   }
 }

@@ -1,6 +1,12 @@
-mc-26.1/libs
-mc-26.1/resources
-mc-26.1/src
+# Decompiled Minecraft source, assets, libraries and jars are Mojang's. They never go into this repository.
+mc-*/src
+mc-*/resources
+mc-*/libs
+mc-*/run
+mc-*/.build
+mc-*/.temp
+mc-*/.update-temp
+mc-*/.pristine.json
 *.bak
 *.jar
 /minecraft

@@ -1,15 +1,15 @@
-import { resolve } from "path";
-import { readProjectJson, writeProjectJson, getProjectDir } from "../lib/project";
+import { resolve } from "node:path";
+import { readProjectJson, writeProjectJson, getProjectDir, storeJarPath } from "../lib/project";
 import { extractJar } from "../lib/jar";
 import { decompileClasses } from "../lib/vineflower";
-import { hashFile } from "../lib/hash";
-import { $ } from "bun";
+import { hashFile, hashString } from "../lib/hash";
+import { copyInto, mkdirp, rmrf, toPosix } from "../lib/fsx";
+import { classifyChange, hashSources, readPristine, writePristine, type ChangeType } from "../lib/pristine";
 
-interface FileChange {
-  path: string;
-  type: "added" | "modified" | "deleted" | "conflict";
-}
-
+// Moves a project to a new Minecraft jar without losing local edits.
+//   a file you did not touch            -> replaced with the new decompile
+//   a file you edited, unchanged upstream -> left alone
+//   a file you edited that also changed upstream -> written with both versions between conflict markers
 export async function update(projectName: string, newJarPath: string) {
   const projectDir = await getProjectDir(projectName);
   const metadata = await readProjectJson(projectDir);
@@ -21,140 +21,79 @@ export async function update(projectName: string, newJarPath: string) {
   const tempDir = resolve(projectDir, ".update-temp");
   const newSrcDir = resolve(tempDir, "src");
 
-  // Clean temp directory
-  await $`rm -rf ${tempDir}`;
-  await $`mkdir -p ${tempDir}/extracted ${newSrcDir}`;
+  await rmrf(tempDir);
+  await mkdirp(newSrcDir);
 
-  // Extract and decompile new JAR
   console.log("Extracting new JAR...");
   await extractJar(resolvedJar, resolve(tempDir, "extracted"));
 
   console.log("Decompiling new JAR...");
-  await decompileClasses(resolve(tempDir, "extracted"), newSrcDir);
+  const vineflowerVersion = await decompileClasses(resolve(tempDir, "extracted"), newSrcDir);
 
-  // Compare files
   console.log("\nComparing files...");
-  const changes = await compareDirectories(srcDir, newSrcDir);
+  const pristine = await readPristine(projectDir);
+  if (!pristine) {
+    console.log("No recorded baseline (.pristine.json). Every file that differs is treated as a conflict.");
+  }
+  const nextPristine = await hashSources(newSrcDir);
+  const counts: Record<ChangeType | "deleted", number> = {
+    unchanged: 0,
+    added: 0,
+    modified: 0,
+    "kept-local": 0,
+    conflict: 0,
+    deleted: 0,
+  };
 
-  // Report changes
-  const added = changes.filter((c) => c.type === "added");
-  const modified = changes.filter((c) => c.type === "modified");
-  const deleted = changes.filter((c) => c.type === "deleted");
-  const conflicts = changes.filter((c) => c.type === "conflict");
-
-  console.log(`\nChanges detected:`);
-  console.log(`  Added: ${added.length}`);
-  console.log(`  Modified: ${modified.length}`);
-  console.log(`  Deleted: ${deleted.length}`);
-  console.log(`  Conflicts: ${conflicts.length}`);
-
-  // Apply changes
-  console.log("\nApplying changes...");
-
-  // Add new files
-  for (const change of added) {
-    const newPath = resolve(newSrcDir, change.path);
-    const destPath = resolve(srcDir, change.path);
-    await $`mkdir -p ${resolve(destPath, "..")}`;
-    await $`cp ${newPath} ${destPath}`;
-    console.log(`  + ${change.path}`);
+  for (const [file, nextHash] of Object.entries(nextPristine)) {
+    const localFile = Bun.file(resolve(srcDir, file));
+    const localText = (await localFile.exists()) ? await localFile.text() : undefined;
+    const localHash = localText === undefined ? undefined : await hashString(localText);
+    const change = classifyChange(localHash, pristine?.[file], nextHash);
+    counts[change]++;
+    if (change === "added" || change === "modified") {
+      await copyInto(resolve(newSrcDir, file), resolve(srcDir, file));
+      console.log(`  ${change === "added" ? "+" : "M"} ${file}`);
+    } else if (change === "conflict") {
+      const upstream = await Bun.file(resolve(newSrcDir, file)).text();
+      await Bun.write(resolve(srcDir, file), `<<<<<<< LOCAL\n${localText}=======\n${upstream}>>>>>>> UPSTREAM\n`);
+      console.log(`  C ${file} (conflict markers added)`);
+    } else if (change === "kept-local") {
+      console.log(`  = ${file} (your edit kept)`);
+    }
   }
 
-  // Update modified files (no local changes)
-  for (const change of modified) {
-    const newPath = resolve(newSrcDir, change.path);
-    const destPath = resolve(srcDir, change.path);
-    await $`cp ${newPath} ${destPath}`;
-    console.log(`  M ${change.path}`);
+  // Files the new version no longer has are reported, never removed.
+  const glob = new Bun.Glob("**/*.java");
+  for await (const found of glob.scan({ cwd: srcDir, onlyFiles: true })) {
+    const file = toPosix(found);
+    if (!(file in nextPristine)) {
+      counts.deleted++;
+      console.log(`  - ${file} (gone upstream, still present locally)`);
+    }
   }
 
-  // Handle conflicts with git-style markers
-  for (const change of conflicts) {
-    await applyConflict(srcDir, newSrcDir, change.path);
-    console.log(`  C ${change.path} (conflict markers added)`);
-  }
+  console.log(`\nChanges:`);
+  console.log(`  Added: ${counts.added}`);
+  console.log(`  Replaced (no local edits): ${counts.modified}`);
+  console.log(`  Kept (local edits, unchanged upstream): ${counts["kept-local"]}`);
+  console.log(`  Conflicts: ${counts.conflict}`);
+  console.log(`  Gone upstream: ${counts.deleted}`);
 
-  // Note deleted files but don't remove (user may want them)
-  for (const change of deleted) {
-    console.log(`  - ${change.path} (still present locally)`);
-  }
+  await writeProjectJson(projectDir, {
+    ...metadata,
+    sourceJar: storeJarPath(resolvedJar),
+    sourceJarHash: await hashFile(resolvedJar),
+    decompileDate: new Date().toISOString(),
+    vineflowerVersion,
+  });
+  await writePristine(projectDir, nextPristine);
 
-  // Update project.json
-  const newHash = await hashFile(resolvedJar);
-  metadata.sourceJar = resolvedJar;
-  metadata.sourceJarHash = newHash;
-  metadata.decompileDate = new Date().toISOString();
-  await writeProjectJson(projectDir, metadata);
+  await rmrf(tempDir);
 
-  // Cleanup
-  await $`rm -rf ${tempDir}`;
-
-  console.log(`\nUpdate complete!`);
-  if (conflicts.length > 0) {
-    console.log(`\nWARNING: ${conflicts.length} files have conflicts that need manual resolution.`);
+  console.log(`\nUpdate complete! Run 'check' again: the preserve list belongs to the old version.`);
+  if (counts.conflict > 0) {
+    console.log(`\nWARNING: ${counts.conflict} files have conflicts that need manual resolution.`);
     console.log(`Search for "<<<<<<< LOCAL" in your source files.`);
   }
-}
-
-async function compareDirectories(
-  oldDir: string,
-  newDir: string
-): Promise<FileChange[]> {
-  const changes: FileChange[] = [];
-  const glob = new Bun.Glob("**/*.java");
-
-  // Track files we've seen in new directory
-  const newFiles = new Set<string>();
-
-  // Check new files against old
-  for await (const file of glob.scan({ cwd: newDir, onlyFiles: true })) {
-    newFiles.add(file);
-    const oldPath = resolve(oldDir, file);
-    const newPath = resolve(newDir, file);
-
-    const oldFile = Bun.file(oldPath);
-    if (!(await oldFile.exists())) {
-      changes.push({ path: file, type: "added" });
-      continue;
-    }
-
-    // Compare content
-    const oldContent = await oldFile.text();
-    const newContent = await Bun.file(newPath).text();
-
-    if (oldContent !== newContent) {
-      // Check if local file was modified from original
-      // For now, assume any difference is a potential conflict if old differs from new
-      // In a real implementation, we'd track original hashes
-      changes.push({ path: file, type: "modified" });
-    }
-  }
-
-  // Check for deleted files
-  for await (const file of glob.scan({ cwd: oldDir, onlyFiles: true })) {
-    if (!newFiles.has(file)) {
-      changes.push({ path: file, type: "deleted" });
-    }
-  }
-
-  return changes;
-}
-
-async function applyConflict(
-  oldDir: string,
-  newDir: string,
-  filePath: string
-): Promise<void> {
-  const oldPath = resolve(oldDir, filePath);
-  const newPath = resolve(newDir, filePath);
-
-  const localContent = await Bun.file(oldPath).text();
-  const upstreamContent = await Bun.file(newPath).text();
-
-  const conflictContent = `<<<<<<< LOCAL
-${localContent}=======
-${upstreamContent}>>>>>>> UPSTREAM
-`;
-
-  await Bun.write(oldPath, conflictContent);
 }

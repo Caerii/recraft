@@ -1,4 +1,5 @@
-import { resolve } from "path";
+import { resolve } from "node:path";
+import { toPosix } from "../lib/fsx";
 import { getProjectDir, readProjectJson, writeProjectJson } from "../lib/project";
 
 // Patterns that indicate decompilation artifacts that won't compile
@@ -7,9 +8,11 @@ const DECOMPILE_ARTIFACTS = [
   /<VAR_NAMELESS/,
   /StringConcatFactory\.</,
   /LambdaMetafactory\.</,
-  /\.<[A-Z]\s*>/,  // Suspicious single-letter generic like .<E> or .<T>
-  /\.<Collection<\? extends [A-Z]>>/,  // Generic with unbound type param
+  /\.<[A-Z]\s*>/, // Suspicious single-letter generic like .<E> or .<T>
+  /\.<Collection<\? extends [A-Z]>>/, // Generic with unbound type param
 ];
+
+export const hasDecompileArtifact = (source: string) => DECOMPILE_ARTIFACTS.some((pattern) => pattern.test(source));
 
 export async function checkDecompile(projectName: string) {
   const projectDir = await getProjectDir(projectName);
@@ -20,18 +23,12 @@ export async function checkDecompile(projectName: string) {
 
   const glob = new Bun.Glob("**/*.java");
   const problematicFiles: string[] = [];
-
   for await (const file of glob.scan({ cwd: srcDir, onlyFiles: true })) {
-    const filePath = resolve(srcDir, file);
-    const content = await Bun.file(filePath).text();
-
-    for (const pattern of DECOMPILE_ARTIFACTS) {
-      if (pattern.test(content)) {
-        problematicFiles.push(file);
-        break;
-      }
+    if (hasDecompileArtifact(await Bun.file(resolve(srcDir, file)).text())) {
+      problematicFiles.push(toPosix(file));
     }
   }
+  problematicFiles.sort();
 
   if (problematicFiles.length === 0) {
     console.log("\nNo decompilation artifacts found! All files should compile.");
@@ -43,15 +40,11 @@ export async function checkDecompile(projectName: string) {
     console.log(`  - ${file}`);
   }
 
-  // Save to project.json for use during compilation
-  const updatedMetadata = {
-    ...metadata,
-    preserveOriginalClasses: problematicFiles.map((f) =>
-      f.replace(/\.java$/, ".class")
-    ),
-  };
-  await writeProjectJson(projectDir, updatedMetadata);
+  // Keep entries added by hand with add-preserve.
+  const preserve = new Set(metadata.preserveOriginalClasses ?? []);
+  for (const file of problematicFiles) preserve.add(file.replace(/\.java$/, ".class"));
+  await writeProjectJson(projectDir, { ...metadata, preserveOriginalClasses: Array.from(preserve).sort() });
 
-  console.log(`\nSaved ${problematicFiles.length} files to project.json for original .class preservation.`);
+  console.log(`\nSaved to project.json: ${preserve.size} files use their original .class.`);
   console.log(`These will be copied from the original JAR during compilation.`);
 }
