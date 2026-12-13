@@ -1,148 +1,167 @@
 # Recraft - Minecraft Java Edition Modding Toolchain
 
-A toolchain for decompiling, modifying, and recompiling Minecraft Java Edition.
+A toolchain for decompiling, modifying, and recompiling Minecraft Java Edition. It runs on Linux, macOS and Windows.
+
+Minecraft's code and assets belong to Mojang. This repository holds the tool and each project's `project.json` only; `.gitignore` keeps decompiled source, resources, libraries and jars out. Do not commit or share them.
 
 ## Prerequisites
 
 - [Bun](https://bun.sh/) runtime
-- [Vineflower](https://github.com/Vineflower/vineflower) decompiler (installed at `/opt/homebrew/bin/vineflower`)
-- Java 25+ with preview features
-- `jq` for JSON parsing (used by launch script)
-- Minecraft Java Edition installed (for libraries)
+- A JDK matching the Minecraft version (26.x needs Java 25). `java`, `javac` and `jar` must be on `PATH`.
+- [Vineflower](https://github.com/Vineflower/vineflower), found in this order:
+  - `VINEFLOWER_JAR`: path to a Vineflower jar, run with `java -jar`
+  - `VINEFLOWER`: path to an executable
+  - the Homebrew install at `/opt/homebrew/bin/vineflower`
+  - `vineflower` on `PATH`
+
+No launcher install is needed for the server, or to decompile and compile the client. Starting the client needs the launcher's assets (see step 8).
 
 ## Installation
 
 ```bash
 cd tool
 bun install
+bun test
 ```
 
 ## Workflow
 
-### 1. Decompile a Minecraft JAR
+Commands are run from `tool/` as `bun run src/index.ts <command>`.
+
+### 1. Get a Minecraft jar
 
 ```bash
-cd tool
-bun run src/index.ts decompile /path/to/minecraft.jar [project-name]
+bun run src/index.ts fetch 26.4                  # client jar and this host's libraries
+bun run src/index.ts fetch 26.4 --side server    # server jar, unpacked from Mojang's bundle with its libraries
+bun run src/index.ts fetch latest
 ```
 
-This creates a project directory with:
-- `src/` - Decompiled Java source files
-- `resources/` - Non-class files (assets, data, etc.)
-- `libs/` - Library JARs (populated in next step)
-- `project.json` - Project metadata
+Files go to `minecraft/` at the repository root, in the launcher's layout (`versions/`, `libraries/`). Downloads come only from Mojang's hosts and are checked against the hashes in Mojang's version file. You can skip this step and point the later commands at a jar and a launcher directory you already have.
 
-### 2. Set up libraries
-
-Copy required library JARs from your Minecraft installation:
+### 2. Decompile
 
 ```bash
-bun run src/index.ts setup-libs <project-name> [minecraft-dir]
+bun run src/index.ts decompile ../minecraft/versions/26.4/26.4.jar mc-26.4
 ```
 
-Default minecraft-dir is `~/Library/Application Support/minecraft` on macOS.
+This creates a project directory beside `tool/` with:
+- `src/` - decompiled Java source
+- `resources/` - non-class files (assets, data, etc.)
+- `libs/` - library jars (filled in the next step)
+- `project.json` - project metadata
+- `.pristine.json` - hashes of the decompiler's output, used by `update`
 
-### 3. Check for decompilation artifacts
-
-Some files may not decompile cleanly. This command finds them and marks them for preservation:
+### 3. Set up libraries
 
 ```bash
-bun run src/index.ts check <project-name>
+bun run src/index.ts setup-libs mc-26.4 [minecraft-dir]
 ```
 
-Files with decompilation artifacts will use the original `.class` files instead of being recompiled.
+Copies the libraries this host needs and records the Java release, main class and asset index in `project.json`. The default `minecraft-dir` is `minecraft/` at the repository root; pass a launcher directory to use an installed game:
 
-### 4. Make your modifications
+| OS | Launcher directory |
+|----|--------------------|
+| Windows | `%APPDATA%\.minecraft` |
+| macOS | `~/Library/Application Support/minecraft` |
+| Linux | `~/.minecraft` |
 
-Edit the Java source files in `<project>/src/`. For example, to add splash text to the title screen, modify `net/minecraft/client/gui/screens/TitleScreen.java`.
-
-### 5. Manually preserve files (optional)
-
-If compilation fails on specific files, add them to the preservation list:
+### 4. Check for decompilation artifacts
 
 ```bash
-bun run src/index.ts add-preserve <project-name> <java-files...>
+bun run src/index.ts check mc-26.4
 ```
 
-### 6. Compile
+Files that did not decompile cleanly are added to `preserveOriginalClasses`; their original `.class` files are used instead of being recompiled.
+
+### 5. Make your modifications
+
+Edit the Java source in `<project>/src/`.
+
+### 6. Manually preserve files (optional)
+
+If compilation fails on specific files:
 
 ```bash
-bun run src/index.ts compile <project-name> [output.jar]
+bun run src/index.ts add-preserve mc-26.4 <java-files...>
 ```
 
-This:
-- Compiles all Java source (except preserved files)
-- Copies original `.class` files for preserved entries
-- Copies resources
-- Creates the modded JAR
-
-### 7. Run the modded game
-
-Use the provided launch script:
+### 7. Compile
 
 ```bash
-./launch-modded.sh
+bun run src/index.ts compile mc-26.4 [output.jar]
 ```
 
-Or configure the Minecraft launcher to use your modded JAR.
+Compiles all source except preserved files, copies the preserved classes (with their inner classes) from the original jar, copies resources, and writes `<project>/<project>-modded.jar`.
+
+Settings in `project.json`: `javaRelease` (passed to `javac --release`), `enablePreview` (default `true`). `RECRAFT_JAVAC_ARGS` adds javac options, for example `-J-Xmx4g`.
+
+### 8. Run
+
+```bash
+bun run src/index.ts run mc-26.4-server --nogui   # server
+bun run src/index.ts run mc-26.4                  # client
+```
+
+Runs in `<project>/run`.
+- **Server:** it stops at Mojang's EULA until you accept it yourself in `run/eula.txt`.
+- **Client:** needs the official launcher to have downloaded this version's assets. Set `MINECRAFT_DIR` if the launcher is not in the directory from the table above. `launch-modded.sh` is the original macOS-only script and is kept for reference.
+
+### 9. Move to a new Minecraft version
+
+```bash
+bun run src/index.ts fetch 26.5
+bun run src/index.ts update mc-26.4 ../minecraft/versions/26.5/26.5.jar
+bun run src/index.ts check mc-26.4
+```
+
+`update` keeps your edits:
+- a file you did not touch is replaced with the new decompile
+- a file you edited that did not change upstream is left alone
+- a file you edited that also changed upstream is written with both versions between `<<<<<<< LOCAL` and `>>>>>>> UPSTREAM`
+- files that no longer exist upstream are reported, not removed
+
+A project made before `.pristine.json` existed has no baseline, so every differing file is treated as a conflict.
 
 ## Commands Reference
 
 | Command | Description |
 |---------|-------------|
-| `decompile <jar> [name]` | Decompile a Minecraft JAR to a new project |
-| `compile <project> [output]` | Compile project back to JAR |
-| `setup-libs <project> [mc-dir]` | Copy library JARs from Minecraft installation |
+| `fetch <version> [--side client\|server]` | Download a version and its libraries from Mojang |
+| `decompile <jar> [name]` | Decompile a Minecraft jar to a new project |
+| `setup-libs <project> [mc-dir]` | Copy this host's library jars into the project |
 | `check <project>` | Find files with decompilation artifacts |
 | `add-preserve <project> <files...>` | Manually mark files to use original .class |
-| `update <project> <jar>` | Update project from a new Minecraft version |
+| `compile <project> [output]` | Compile project back to a jar |
+| `run <project> [args...]` | Run the compiled jar |
+| `update <project> <jar>` | Update project from a new Minecraft version, keeping edits |
+
+`<project>` is a directory name beside `tool/`, or a path.
 
 ## Project Structure
 
 ```
 recraft/
-├── tool/                    # The mcmod toolchain
-│   └── src/
-│       ├── index.ts         # CLI entry point
-│       ├── commands/        # Command implementations
-│       └── lib/             # Shared utilities
-├── mc-26.1/                 # Example project
-│   ├── src/                 # Decompiled Java source
-│   ├── resources/           # Assets, data files
-│   ├── libs/                # Library JARs
-│   └── project.json         # Project metadata
-└── launch-modded.sh         # Launch script for macOS
++-- tool/                    # The mcmod toolchain
+|   +-- src/
+|   |   +-- index.ts         # CLI entry point
+|   |   +-- commands/        # Command implementations
+|   |   +-- lib/             # Shared utilities
+|   +-- test/                # bun test
++-- minecraft/               # Filled by fetch (not committed)
++-- mc-26.1/                 # Example project (26.1-snapshot-1)
+|   +-- project.json         # Project metadata (the only committed file)
++-- launch-modded.sh         # Original macOS client launch script
 ```
 
 ## How Preservation Works
 
-Some Java files don't decompile perfectly - they may contain artifacts like:
+Some Java files don't decompile perfectly. They may contain artifacts like:
 - `SwitchBootstraps.typeSwitch`
 - `LambdaMetafactory`
 - Nameless variables
 
 These files are added to `preserveOriginalClasses` in `project.json`. During compilation:
 1. The file is excluded from javac
-2. The original `.class` is copied from the source JAR
-3. Inner classes are also copied automatically
+2. The original `.class` is copied from the source jar
 
-## Troubleshooting
-
-### NoSuchMethodError at runtime
-
-This usually means wrong library versions on the classpath. The launch script parses the version JSON to include only the correct libraries. Make sure you're using `launch-modded.sh` or properly constructing the classpath.
-
-### Compilation errors
-
-If a file fails to compile:
-1. Check if it's a decompilation artifact issue
-2. Run `bun run src/index.ts add-preserve <project> path/to/File.java`
-3. Recompile
-
-### Missing libraries
-
-Run `setup-libs` to copy libraries from your Minecraft installation. Make sure the version is installed in the launcher first.
-
-## License
-
-For personal/educational use. Minecraft is property of Mojang/Microsoft.
+The list belongs to one Minecraft version and one Vineflower version. Run `check` again after `update`.

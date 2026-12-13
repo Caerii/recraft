@@ -1,75 +1,57 @@
-import { $ } from "bun";
-import { resolve } from "path";
+import { resolve } from "node:path";
+import { mkdirp, rmrf, toPosix } from "./fsx";
+import { joinClasspath } from "./platform";
 
 export interface CompileOptions {
   sourceDir: string;
   outputDir: string;
   classpath?: string[];
-  sourceVersion?: string;
-  targetVersion?: string;
+  release?: number;
+  enablePreview?: boolean;
+  /** Source files to skip, as forward-slash paths relative to sourceDir. */
   excludeFiles?: Set<string>;
 }
 
-export async function compileJava(options: CompileOptions): Promise<void> {
-  const { sourceDir, outputDir, classpath = [], sourceVersion = "25", targetVersion = "25", excludeFiles = new Set() } = options;
+export function javacArgs(options: CompileOptions, fileListPath: string, env = process.env): string[] {
+  const { outputDir, classpath = [], release = 25, enablePreview = true } = options;
+  const args = ["javac", "--release", String(release)];
+  if (enablePreview) args.push("--enable-preview");
+  args.push(...(env.RECRAFT_JAVAC_ARGS ?? "").split(/\s+/).filter(Boolean));
+  args.push("-d", outputDir);
+  if (classpath.length > 0) args.push("-cp", joinClasspath(classpath));
+  args.push(`@${fileListPath}`);
+  return args;
+}
 
-  // Find all .java files
+export async function compileJava(options: CompileOptions): Promise<void> {
+  const { sourceDir, outputDir, excludeFiles = new Set() } = options;
   const glob = new Bun.Glob("**/*.java");
   const javaFiles: string[] = [];
   let excluded = 0;
-
   for await (const file of glob.scan({ cwd: sourceDir, onlyFiles: true })) {
-    if (excludeFiles.has(file)) {
+    if (excludeFiles.has(toPosix(file))) {
       excluded++;
       continue;
     }
     javaFiles.push(resolve(sourceDir, file));
   }
-
   if (excluded > 0) {
     console.log(`Excluded ${excluded} files from compilation`);
   }
-
   if (javaFiles.length === 0) {
     throw new Error("No .java files found to compile");
   }
-
   console.log(`Compiling ${javaFiles.length} Java files...`);
 
-  // Build javac command
-  const args = [
-    "javac",
-    "-source", sourceVersion,
-    "-target", targetVersion,
-    "--enable-preview",
-    "-d", outputDir,
-  ];
-
-  // Add classpath if provided
-  if (classpath.length > 0) {
-    args.push("-cp", classpath.join(":"));
-  }
-
-  // Write file list to a temporary file (javac @file syntax for many files)
+  await mkdirp(outputDir);
+  // javac reads the file list from an argument file. Inside one, a backslash is an escape,
+  // so paths are written quoted with forward slashes.
   const fileListPath = resolve(outputDir, ".javac-files");
-  await Bun.write(fileListPath, javaFiles.join("\n"));
+  await Bun.write(fileListPath, javaFiles.map((f) => `"${toPosix(f)}"`).join("\n"));
 
-  args.push(`@${fileListPath}`);
-
-  // Ensure output directory exists
-  await $`mkdir -p ${outputDir}`;
-
-  // Run javac
-  const proc = Bun.spawn(args, {
-    stdout: "inherit",
-    stderr: "inherit",
-  });
-
+  const proc = Bun.spawn(javacArgs(options, fileListPath), { stdout: "inherit", stderr: "inherit" });
   const exitCode = await proc.exited;
-
-  // Cleanup file list
-  await $`rm -f ${fileListPath}`;
-
+  await rmrf(fileListPath);
   if (exitCode !== 0) {
     throw new Error(`javac exited with code ${exitCode}`);
   }
@@ -78,7 +60,6 @@ export async function compileJava(options: CompileOptions): Promise<void> {
 export async function findLibraries(libsDir: string): Promise<string[]> {
   const glob = new Bun.Glob("**/*.jar");
   const jars: string[] = [];
-
   try {
     for await (const file of glob.scan({ cwd: libsDir, onlyFiles: true })) {
       jars.push(resolve(libsDir, file));
@@ -86,6 +67,5 @@ export async function findLibraries(libsDir: string): Promise<string[]> {
   } catch {
     // libs directory may not exist
   }
-
-  return jars;
+  return jars.sort();
 }
