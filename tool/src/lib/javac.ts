@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { relative, resolve } from "node:path";
 import { mkdirp, rmrf, toPosix } from "./fsx";
 import { joinClasspath } from "./platform";
 
@@ -23,7 +23,20 @@ export function javacArgs(options: CompileOptions, fileListPath: string, env = p
   return args;
 }
 
-export async function compileJava(options: CompileOptions): Promise<void> {
+// Source files javac reported errors in, as forward-slash paths relative to sourceDir.
+export function failedSources(javacOutput: string, sourceDir: string): string[] {
+  const files = new Set<string>();
+  for (const line of javacOutput.split(/\r?\n/)) {
+    const match = line.match(/^(.+\.java):\d+: error:/);
+    if (!match) continue;
+    const rel = toPosix(relative(sourceDir, match[1]));
+    if (!rel.startsWith("..")) files.add(rel);
+  }
+  return Array.from(files).sort();
+}
+
+// Returns the files that failed to compile. Throws on failure unless `collectFailures` is set.
+export async function compileJava(options: CompileOptions, collectFailures = false): Promise<string[]> {
   const { sourceDir, outputDir, excludeFiles = new Set() } = options;
   const glob = new Bun.Glob("**/*.java");
   const javaFiles: string[] = [];
@@ -49,12 +62,21 @@ export async function compileJava(options: CompileOptions): Promise<void> {
   const fileListPath = resolve(outputDir, ".javac-files");
   await Bun.write(fileListPath, javaFiles.map((f) => `"${toPosix(f)}"`).join("\n"));
 
-  const proc = Bun.spawn(javacArgs(options, fileListPath), { stdout: "inherit", stderr: "inherit" });
+  const proc = Bun.spawn(javacArgs(options, fileListPath), {
+    stdout: "inherit",
+    stderr: collectFailures ? "pipe" : "inherit",
+  });
+  const errors = collectFailures ? await new Response(proc.stderr as ReadableStream).text() : "";
   const exitCode = await proc.exited;
   await rmrf(fileListPath);
-  if (exitCode !== 0) {
+  if (exitCode === 0) return [];
+  const failed = failedSources(errors, sourceDir);
+  if (!collectFailures || failed.length === 0) {
+    if (errors) process.stderr.write(errors.slice(-4000));
     throw new Error(`javac exited with code ${exitCode}`);
   }
+  console.log(`javac reported ${(errors.match(/: error:/g) ?? []).length} errors in ${failed.length} files`);
+  return failed;
 }
 
 export async function findLibraries(libsDir: string): Promise<string[]> {

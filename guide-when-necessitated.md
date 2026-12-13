@@ -93,6 +93,14 @@ bun run src/index.ts compile mc-26.4 [output.jar]
 
 Compiles all source except preserved files, copies the preserved classes (with their inner classes) from the original jar, copies resources, and writes `<project>/<project>-modded.jar`.
 
+`check` only knows a few artifact patterns, and a fresh decompile usually has more files javac rejects (mostly generics the decompiler could not recover). `--auto-preserve` handles those: each file javac reports an error in is added to the preserve list and the compile is retried, up to 10 times.
+
+```bash
+bun run src/index.ts compile mc-26.4 --auto-preserve
+```
+
+Use it once on a fresh decompile, before you edit anything. After that, compile without it, so an error in your own change is reported instead of being silently replaced by the original class.
+
 Settings in `project.json`: `javaRelease` (passed to `javac --release`), `enablePreview` (default `true`). `RECRAFT_JAVAC_ARGS` adds javac options, for example `-J-Xmx4g`.
 
 ### 8. Run
@@ -131,7 +139,7 @@ A project made before `.pristine.json` existed has no baseline, so every differi
 | `setup-libs <project> [mc-dir]` | Copy this host's library jars into the project |
 | `check <project>` | Find files with decompilation artifacts |
 | `add-preserve <project> <files...>` | Manually mark files to use original .class |
-| `compile <project> [output]` | Compile project back to a jar |
+| `compile <project> [output] [--auto-preserve]` | Compile project back to a jar |
 | `run <project> [args...]` | Run the compiled jar |
 | `update <project> <jar>` | Update project from a new Minecraft version, keeping edits |
 
@@ -148,8 +156,10 @@ recraft/
 |   |   +-- lib/             # Shared utilities
 |   +-- test/                # bun test
 +-- minecraft/               # Filled by fetch (not committed)
-+-- mc-26.1/                 # Example project (26.1-snapshot-1)
-|   +-- project.json         # Project metadata (the only committed file)
++-- mc-26.4/                 # Client project for Minecraft 26.4
++-- mc-26.4-server/          # Server project for Minecraft 26.4
++-- mc-26.1/                 # Original example project (26.1-snapshot-1)
+|   +-- project.json         # Project metadata (the only committed file in a project)
 +-- launch-modded.sh         # Original macOS client launch script
 ```
 

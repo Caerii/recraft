@@ -3,7 +3,7 @@ import { defaultLauncherDir, hostOs, joinClasspath, rulesAllow } from "../src/li
 import { assertMojangUrl, libraryArtifacts, parseBundleList, pickVersion, type VersionJson } from "../src/lib/mojang";
 import { classifyChange } from "../src/lib/pristine";
 import { resolveSourceJar, storeJarPath, type ProjectMetadata } from "../src/lib/project";
-import { javacArgs } from "../src/lib/javac";
+import { failedSources, javacArgs } from "../src/lib/javac";
 import { resolveVineflower } from "../src/lib/vineflower";
 import { toClassEntry } from "../src/commands/add-preserve";
 import { hasDecompileArtifact } from "../src/commands/check-decompile";
@@ -145,4 +145,12 @@ test("launcher directory follows the convention of each platform", () => {
   expect(defaultLauncherDir("windows", { APPDATA: "C:/Users/u/AppData/Roaming" })).toBe("C:/Users/u/AppData/Roaming/.minecraft");
   expect(defaultLauncherDir("osx", { HOME: "/Users/u" })).toBe("/Users/u/Library/Application Support/minecraft");
   expect(defaultLauncherDir("linux", { HOME: "/home/u" })).toBe("/home/u/.minecraft");
+});
+
+test("javac errors are mapped back to source files on either platform", () => {
+  const unix = "/p/src/net/A.java:12: error: incompatible types\n  x\n/p/src/net/A.java:30: error: again\n/p/src/net/B.java:3: warning: w\n/p/src/C.java:1: error: e\n/other/D.java:1: error: e";
+  expect(failedSources(unix, "/p/src")).toEqual(["C.java", "net/A.java"]);
+  if (process.platform === "win32") {
+    expect(failedSources("C:\\p\\src\\net\\A.java:12: error: x", "C:\\p\\src")).toEqual(["net/A.java"]);
+  }
 });

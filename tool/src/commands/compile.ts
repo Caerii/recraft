@@ -1,12 +1,19 @@
 import { resolve, dirname } from "node:path";
-import { readProjectJson, getProjectDir, resolveSourceJar } from "../lib/project";
+import { readProjectJson, writeProjectJson, getProjectDir, resolveSourceJar } from "../lib/project";
 import { compileJava, findLibraries } from "../lib/javac";
 import { createJar, extractJar } from "../lib/jar";
 import { copyInto, copyTree, exists, mkdirp, rmrf } from "../lib/fsx";
 
-export async function compile(projectName: string, outputPath?: string) {
+export interface CompileFlags {
+  /** When javac rejects a file, add it to the preserve list and try again. */
+  autoPreserve?: boolean;
+}
+
+const MAX_ATTEMPTS = 10;
+
+export async function compile(projectName: string, outputPath?: string, flags: CompileFlags = {}) {
   const projectDir = await getProjectDir(projectName);
-  const metadata = await readProjectJson(projectDir);
+  let metadata = await readProjectJson(projectDir);
   const sourceJar = resolveSourceJar(metadata);
 
   console.log(`Compiling project: ${metadata.name}`);
@@ -18,34 +25,54 @@ export async function compile(projectName: string, outputPath?: string) {
   const classesDir = resolve(tempDir, "classes");
 
   await rmrf(tempDir);
-  await mkdirp(classesDir);
 
-  const classpath = await findLibraries(libsDir);
-  if (classpath.length > 0) {
-    console.log(`Using ${classpath.length} library JARs in classpath`);
+  const libraries = await findLibraries(libsDir);
+  if (libraries.length > 0) {
+    console.log(`Using ${libraries.length} library JARs in classpath`);
   }
-
-  // Files on the preserve list are not recompiled; their original .class files are used instead.
-  const preserveClasses = metadata.preserveOriginalClasses ?? [];
-  const excludeJavaFiles = new Set(preserveClasses.map((c) => c.replace(/\.class$/, ".java")));
-
-  // The original jar goes on the classpath so preserved classes and their inner classes resolve.
   const jarExtractDir = resolve(tempDir, "original-classes");
-  if (preserveClasses.length > 0) {
-    console.log(`Preserving ${preserveClasses.length} original .class files`);
-    console.log("Adding original JAR to classpath...");
-    classpath.push(sourceJar);
-    await extractJar(sourceJar, jarExtractDir);
-  }
+  let extracted = false;
+  let preserveClasses: string[] = [];
 
-  await compileJava({
-    sourceDir: srcDir,
-    outputDir: classesDir,
-    classpath,
-    release: metadata.javaRelease,
-    enablePreview: metadata.enablePreview,
-    excludeFiles: excludeJavaFiles,
-  });
+  for (let attempt = 1; ; attempt++) {
+    await rmrf(classesDir);
+    await mkdirp(classesDir);
+
+    // Files on the preserve list are not recompiled; their original .class files are used instead.
+    preserveClasses = metadata.preserveOriginalClasses ?? [];
+    const excludeJavaFiles = new Set(preserveClasses.map((c) => c.replace(/\.class$/, ".java")));
+
+    // The original jar goes on the classpath so preserved classes and their inner classes resolve.
+    const classpath = [...libraries];
+    if (preserveClasses.length > 0) {
+      console.log(`Preserving ${preserveClasses.length} original .class files`);
+      classpath.push(sourceJar);
+      if (!extracted) {
+        await extractJar(sourceJar, jarExtractDir);
+        extracted = true;
+      }
+    }
+
+    const failed = await compileJava(
+      {
+        sourceDir: srcDir,
+        outputDir: classesDir,
+        classpath,
+        release: metadata.javaRelease,
+        enablePreview: metadata.enablePreview,
+        excludeFiles: excludeJavaFiles,
+      },
+      flags.autoPreserve,
+    );
+    if (failed.length === 0) break;
+    if (attempt >= MAX_ATTEMPTS) throw new Error(`Still failing after ${MAX_ATTEMPTS} attempts`);
+
+    const preserve = new Set(preserveClasses);
+    for (const file of failed) preserve.add(file.replace(/\.java$/, ".class"));
+    metadata = { ...metadata, preserveOriginalClasses: Array.from(preserve).sort() };
+    await writeProjectJson(projectDir, metadata);
+    console.log(`Added ${failed.length} files to the preserve list (${preserve.size} total); compiling again...`);
+  }
 
   if (preserveClasses.length > 0) {
     console.log("Copying preserved .class files to output...");

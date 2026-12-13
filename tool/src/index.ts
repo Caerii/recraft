@@ -34,7 +34,8 @@ program
   .description("Compile Java source back to a JAR")
   .argument("<project>", "Project directory name")
   .argument("[output]", "Output JAR path")
-  .action(compile);
+  .option("--auto-preserve", "When javac rejects a file, keep its original .class and try again")
+  .action((project, output, options) => compile(project, output, options));
 
 program
   .command("update")
